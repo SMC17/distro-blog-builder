@@ -2010,7 +2010,24 @@ pub fn jsonEscape(alloc: Allocator, src: []const u8) ![]u8 {
     return out.toOwnedSlice(alloc);
 }
 
-pub fn renderSitemap(alloc: Allocator, posts: []const Post, site_url: []const u8) ![]u8 {
+// ---------------------------------------------------------------- sitemap
+
+/// One page that is live in public/, in the form the sitemap needs: a
+/// site-relative URL path starting with "/" ("/" for the homepage,
+/// "/essays.html", "/posts/hello.html") plus an optional lastmod value taken
+/// from the page's own frontmatter date.
+pub const SitemapPage = struct {
+    path: []const u8,
+    lastmod: ?[]const u8 = null,
+};
+
+/// Render sitemap.xml from the set of pages the build emitted. The sitemap
+/// never invents a URL: a page the build did not write (an optional
+/// `content/index.template.html` the site does not have, say) cannot appear
+/// here, and every page the build did write can. The homepage goes first when
+/// it exists; the rest keep the caller's order (newest post first). Repeated
+/// paths are dropped, so a re-rendered canon slot cannot appear twice.
+pub fn renderSitemap(alloc: Allocator, pages: []const SitemapPage, site_url: []const u8) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(alloc);
     const su = std.mem.trimEnd(u8, site_url, "/");
@@ -2021,26 +2038,47 @@ pub fn renderSitemap(alloc: Allocator, posts: []const Post, site_url: []const u8
         \\
     );
 
-    const home = try std.fmt.allocPrint(alloc, "<url><loc>{s}/</loc></url>\n", .{su});
-    defer alloc.free(home);
-    try out.appendSlice(alloc, home);
+    var seen: std.ArrayList([]const u8) = .empty;
+    defer seen.deinit(alloc);
 
-    const essays = try std.fmt.allocPrint(alloc, "<url><loc>{s}/essays.html</loc></url>\n", .{su});
-    defer alloc.free(essays);
-    try out.appendSlice(alloc, essays);
-
-    const about = try std.fmt.allocPrint(alloc, "<url><loc>{s}/about.html</loc></url>\n", .{su});
-    defer alloc.free(about);
-    try out.appendSlice(alloc, about);
-
-    for (posts) |p| {
-        const u = try std.fmt.allocPrint(alloc, "<url><loc>{s}/posts/{s}.html</loc><lastmod>{s}</lastmod></url>\n", .{ su, p.slug, p.fm.date });
-        defer alloc.free(u);
-        try out.appendSlice(alloc, u);
+    if (indexOfPage(pages, "/")) |home| {
+        try appendSitemapUrl(alloc, &out, &seen, su, pages[home]);
+    }
+    for (pages) |page| {
+        try appendSitemapUrl(alloc, &out, &seen, su, page);
     }
 
     try out.appendSlice(alloc, "</urlset>\n");
     return out.toOwnedSlice(alloc);
+}
+
+fn indexOfPage(pages: []const SitemapPage, path: []const u8) ?usize {
+    for (pages, 0..) |page, i| {
+        if (std.mem.eql(u8, page.path, path)) return i;
+    }
+    return null;
+}
+
+fn appendSitemapUrl(
+    alloc: Allocator,
+    out: *std.ArrayList(u8),
+    seen: *std.ArrayList([]const u8),
+    site_url: []const u8,
+    page: SitemapPage,
+) !void {
+    if (page.path.len == 0) return;
+    for (seen.items) |already| {
+        if (std.mem.eql(u8, already, page.path)) return;
+    }
+    try seen.append(alloc, page.path);
+
+    const lastmod = if (page.lastmod) |lm| lm else "";
+    const line = if (lastmod.len > 0)
+        try std.fmt.allocPrint(alloc, "<url><loc>{s}{s}</loc><lastmod>{s}</lastmod></url>\n", .{ site_url, page.path, lastmod })
+    else
+        try std.fmt.allocPrint(alloc, "<url><loc>{s}{s}</loc></url>\n", .{ site_url, page.path });
+    defer alloc.free(line);
+    try out.appendSlice(alloc, line);
 }
 
 fn truncateAt(s: []const u8, max: usize) []const u8 {
@@ -3340,4 +3378,73 @@ test "calendar accepts same-day ISO timestamps and holds tomorrow" {
     try std.testing.expect(!isFutureDate("2026-11-13T00:00:00Z", "2026-11-13"));
     try std.testing.expect(!isFutureDate("", today));
     try std.testing.expect(!isFutureDate("short", today));
+}
+
+test "sitemap lists exactly the pages it is given" {
+    const a = std.testing.allocator;
+    const pages = [_]SitemapPage{
+        .{ .path = "/" },
+        .{ .path = "/about.html" },
+        .{ .path = "/essays.html" },
+        .{ .path = "/posts/hello.html", .lastmod = "2026-11-01" },
+    };
+    const out = try renderSitemap(a, &pages, "https://example.invalid");
+    defer a.free(out);
+    const expected =
+        \\<?xml version="1.0" encoding="UTF-8"?>
+        \\<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+        \\<url><loc>https://example.invalid/</loc></url>
+        \\<url><loc>https://example.invalid/about.html</loc></url>
+        \\<url><loc>https://example.invalid/essays.html</loc></url>
+        \\<url><loc>https://example.invalid/posts/hello.html</loc><lastmod>2026-11-01</lastmod></url>
+        \\</urlset>
+        \\
+    ;
+    try std.testing.expectEqualStrings(expected, out);
+}
+
+test "sitemap omits pages the build did not emit" {
+    const a = std.testing.allocator;
+    // A site with no content/index.template.html and no about.template.html:
+    // neither page is written, so neither may be advertised.
+    const pages = [_]SitemapPage{
+        .{ .path = "" },
+        .{ .path = "/essays.html" },
+        .{ .path = "/posts/hello.html", .lastmod = "2026-11-01" },
+    };
+    const out = try renderSitemap(a, &pages, "https://example.invalid");
+    defer a.free(out);
+    try std.testing.expect(std.mem.indexOf(u8, out, "<loc>https://example.invalid/</loc>") == null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "about.html") == null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "<loc>https://example.invalid/essays.html</loc>") != null);
+    // An empty path is dropped rather than rendered as a bare site URL.
+    try std.testing.expect(std.mem.indexOf(u8, out, "<loc>https://example.invalid</loc>") == null);
+}
+
+test "sitemap leads with the homepage and drops repeated paths" {
+    const a = std.testing.allocator;
+    const pages = [_]SitemapPage{
+        .{ .path = "/posts/a.html", .lastmod = "2026-11-02" },
+        .{ .path = "/" },
+        .{ .path = "/posts/a.html", .lastmod = "2026-11-02" },
+    };
+    const out = try renderSitemap(a, &pages, "https://example.invalid");
+    defer a.free(out);
+    const home = std.mem.indexOf(u8, out, "<loc>https://example.invalid/</loc>").?;
+    const post = std.mem.indexOf(u8, out, "<loc>https://example.invalid/posts/a.html</loc>").?;
+    try std.testing.expect(home < post);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, out, "posts/a.html"));
+}
+
+test "sitemap with no pages is still a valid empty urlset" {
+    const a = std.testing.allocator;
+    const out = try renderSitemap(a, &.{}, "https://example.invalid/");
+    defer a.free(out);
+    const expected =
+        \\<?xml version="1.0" encoding="UTF-8"?>
+        \\<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+        \\</urlset>
+        \\
+    ;
+    try std.testing.expectEqualStrings(expected, out);
 }

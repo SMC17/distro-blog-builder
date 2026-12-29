@@ -129,6 +129,49 @@ fn readFileAll(arena: Allocator, io: Io, dir: Io.Dir, path: []const u8) ![]u8 {
     return fr.interface.allocRemaining(arena, .unlimited);
 }
 
+// Write one HTML page and record its site-relative URL for the sitemap.
+// Writing and recording happen in the same call so sitemap.xml cannot drift
+// from the files this run actually emits.
+fn emitHtmlPage(
+    arena: Allocator,
+    io: Io,
+    dir: Io.Dir,
+    url_dir: []const u8, // "" for root-level pages, else "/lab", "/posts", ...
+    sub_path: []const u8,
+    data: []const u8,
+    lastmod: ?[]const u8,
+    pages: *std.ArrayList(lib.SitemapPage),
+) !void {
+    try dir.writeFile(io, .{ .sub_path = sub_path, .data = data });
+    try pages.append(arena, .{
+        .path = try sitemapPath(arena, url_dir, sub_path),
+        .lastmod = lastmod,
+    });
+}
+
+// Record a page that is already on disk and therefore live, without writing
+// it. A site with no content/index.template.html keeps whatever
+// public/index.html it already has, and that page still belongs in the
+// sitemap.
+fn recordPage(arena: Allocator, pages: *std.ArrayList(lib.SitemapPage), path: []const u8) !void {
+    try pages.append(arena, .{ .path = path });
+}
+
+fn fileExists(io: Io, dir: Io.Dir, name: []const u8) bool {
+    const file = dir.openFile(io, name, .{}) catch return false;
+    file.close(io);
+    return true;
+}
+
+// A directory index is served at the directory URL: "index.html" under
+// "/lab" is "/lab/", and the site-root index is "/".
+fn sitemapPath(arena: Allocator, url_dir: []const u8, sub_path: []const u8) ![]const u8 {
+    if (std.mem.eql(u8, sub_path, "index.html")) {
+        return std.fmt.allocPrint(arena, "{s}/", .{url_dir});
+    }
+    return std.fmt.allocPrint(arena, "{s}/{s}", .{ url_dir, sub_path });
+}
+
 fn slugFromName(alloc: Allocator, name: []const u8) ![]const u8 {
     const dot = std.mem.lastIndexOfScalar(u8, name, '.') orelse name.len;
     return alloc.dupe(u8, name[0..dot]);
@@ -239,6 +282,12 @@ pub fn main(init: std.process.Init) !void {
 
     var posts: std.ArrayList(lib.Post) = .empty;
     defer posts.deinit(arena);
+
+    // Every HTML page this run leaves live in public/, in build order.
+    // sitemap.xml is rendered from this list, so it can only ever advertise
+    // pages that exist.
+    var pages: std.ArrayList(lib.SitemapPage) = .empty;
+    defer pages.deinit(arena);
 
     // Track future-dated posts that were filtered out of the public build
     // so the build log surfaces the calendar state on every run.
@@ -358,7 +407,7 @@ pub fn main(init: std.process.Init) !void {
         p_aug.body_html = composed;
         const wrapped = try lib.wrapPost(arena, p_aug, site_url);
         const html_name = try std.fmt.allocPrint(arena, "{s}.html", .{p.slug});
-        try posts_dir.writeFile(io, .{ .sub_path = html_name, .data = wrapped });
+        try emitHtmlPage(arena, io, posts_dir, "/posts", html_name, wrapped, p.fm.date, &pages);
 
         if (!p.fm.draft) {
             const cross = try lib.renderCrosspost(arena, p, site_url);
@@ -368,7 +417,7 @@ pub fn main(init: std.process.Init) !void {
     }
 
     const essays = try lib.renderEssaysIndex(arena, public_posts.items, site_url);
-    try public_dir.writeFile(io, .{ .sub_path = "essays.html", .data = essays });
+    try emitHtmlPage(arena, io, public_dir, "", "essays.html", essays, null, &pages);
 
     // Per-arc index pages. Each is a curated landing for one content arc.
     // Use the same cwd.createDirPath pattern as public_posts above so we
@@ -393,7 +442,7 @@ pub fn main(init: std.process.Init) !void {
     };
     for (arcs) |arc| {
         const page = try lib.renderArcIndex(arena, public_posts.items, arc.prefix, arc.title, arc.blurb, site_url);
-        try arc_dir.writeFile(io, .{ .sub_path = arc.slug_file, .data = page });
+        try emitHtmlPage(arena, io, arc_dir, "/arc", arc.slug_file, page, null, &pages);
     }
 
     const rss = try lib.renderRss(arena, public_posts.items, site_url);
@@ -405,8 +454,8 @@ pub fn main(init: std.process.Init) !void {
     const json_feed = try lib.renderJsonFeed(arena, public_posts.items, site_url);
     try public_dir.writeFile(io, .{ .sub_path = "feed.json", .data = json_feed });
 
-    const sitemap = try lib.renderSitemap(arena, public_posts.items, site_url);
-    try public_dir.writeFile(io, .{ .sub_path = "sitemap.xml", .data = sitemap });
+    // sitemap.xml is written at the very end of the build, once every page
+    // this run emits has been recorded in `pages`.
 
     // Optional: render public/index.html (and about.html) from a template
     // under content/. Templates support {{recent}}, {{recent N}}, and
@@ -423,8 +472,15 @@ pub fn main(init: std.process.Init) !void {
             else => return err,
         };
         const rendered = try lib.renderTemplate(arena, tpl, public_posts.items, site_url);
-        try public_dir.writeFile(io, .{ .sub_path = p.out, .data = rendered });
+        try emitHtmlPage(arena, io, public_dir, "", p.out, rendered, null, &pages);
         std.debug.print("rendered template {s} → {s}\n", .{ p.tpl, p.out });
+    }
+    // No template: the loop above left any existing public page alone, so a
+    // page that is on disk is still live and still belongs in the sitemap.
+    // Repeated paths are dropped when the sitemap is rendered.
+    for (tpl_pairs) |p| {
+        if (!fileExists(io, public_dir, p.out)) continue;
+        try recordPage(arena, &pages, try sitemapPath(arena, "", p.out));
     }
 
     // ----- Portfolio sections: /lab /objects /workshop /canon -----
@@ -449,11 +505,11 @@ pub fn main(init: std.process.Init) !void {
         var lab_dir = try public_dir.openDir(io, "lab", .{});
         defer lab_dir.close(io);
         const idx = try lib.renderLabIndex(arena, lab_entries.items, site_url);
-        try lab_dir.writeFile(io, .{ .sub_path = "index.html", .data = idx });
+        try emitHtmlPage(arena, io, lab_dir, "/lab", "index.html", idx, null, &pages);
         for (lab_entries.items) |entry| {
             const html_name = try std.fmt.allocPrint(arena, "{s}.html", .{entry.slug});
             const wrapped = try lib.renderLabEntry(arena, entry, site_url);
-            try lab_dir.writeFile(io, .{ .sub_path = html_name, .data = wrapped });
+            try emitHtmlPage(arena, io, lab_dir, "/lab", html_name, wrapped, entry.fm.date, &pages);
         }
     }
 
@@ -471,11 +527,11 @@ pub fn main(init: std.process.Init) !void {
         var obj_dir = try public_dir.openDir(io, "objects", .{});
         defer obj_dir.close(io);
         const idx = try lib.renderObjectsIndex(arena, object_entries.items, site_url);
-        try obj_dir.writeFile(io, .{ .sub_path = "index.html", .data = idx });
+        try emitHtmlPage(arena, io, obj_dir, "/objects", "index.html", idx, null, &pages);
         for (object_entries.items) |entry| {
             const html_name = try std.fmt.allocPrint(arena, "{s}.html", .{entry.slug});
             const wrapped = try lib.renderObjectEntry(arena, entry, site_url);
-            try obj_dir.writeFile(io, .{ .sub_path = html_name, .data = wrapped });
+            try emitHtmlPage(arena, io, obj_dir, "/objects", html_name, wrapped, entry.fm.date, &pages);
         }
     }
 
@@ -493,11 +549,11 @@ pub fn main(init: std.process.Init) !void {
         var ws_dir = try public_dir.openDir(io, "workshop", .{});
         defer ws_dir.close(io);
         const idx = try lib.renderWorkshopIndex(arena, workshop_entries.items, site_url);
-        try ws_dir.writeFile(io, .{ .sub_path = "index.html", .data = idx });
+        try emitHtmlPage(arena, io, ws_dir, "/workshop", "index.html", idx, null, &pages);
         for (workshop_entries.items) |entry| {
             const html_name = try std.fmt.allocPrint(arena, "{s}.html", .{entry.slug});
             const wrapped = try lib.renderWorkshopEntry(arena, entry, site_url);
-            try ws_dir.writeFile(io, .{ .sub_path = html_name, .data = wrapped });
+            try emitHtmlPage(arena, io, ws_dir, "/workshop", html_name, wrapped, entry.fm.date, &pages);
         }
     }
 
@@ -518,11 +574,11 @@ pub fn main(init: std.process.Init) !void {
         var sub_dir = try public_dir.openDir(io, "substrate", .{});
         defer sub_dir.close(io);
         const idx = try lib.renderSubstrateIndex(arena, substrate_entries.items, site_url);
-        try sub_dir.writeFile(io, .{ .sub_path = "index.html", .data = idx });
+        try emitHtmlPage(arena, io, sub_dir, "/substrate", "index.html", idx, null, &pages);
         for (substrate_entries.items) |entry| {
             const html_name = try std.fmt.allocPrint(arena, "{s}.html", .{entry.slug});
             const wrapped = try lib.renderSubstrateEntry(arena, entry, site_url);
-            try sub_dir.writeFile(io, .{ .sub_path = html_name, .data = wrapped });
+            try emitHtmlPage(arena, io, sub_dir, "/substrate", html_name, wrapped, entry.fm.date, &pages);
         }
     }
 
@@ -539,7 +595,7 @@ pub fn main(init: std.process.Init) !void {
         var canon_dir = try public_dir.openDir(io, "canon", .{});
         defer canon_dir.close(io);
         const idx = try lib.renderCanonIndex(arena, canon_intro.items, public_posts.items, site_url);
-        try canon_dir.writeFile(io, .{ .sub_path = "index.html", .data = idx });
+        try emitHtmlPage(arena, io, canon_dir, "/canon", "index.html", idx, null, &pages);
         // Per-arc subdirectories with renumbered, book-grade entries.
         for (lib.canon_arcs) |arc| {
             const arc_public_path = try std.fs.path.join(arena, &.{ canon_public, arc.arc_slug });
@@ -569,6 +625,7 @@ pub fn main(init: std.process.Init) !void {
                 }
             }
 
+            const arc_url_dir = try std.fmt.allocPrint(arena, "/canon/{s}", .{arc.arc_slug});
             var arc_posts: std.ArrayList(lib.Post) = .empty;
             defer arc_posts.deinit(arena);
             for (public_posts.items) |jp| {
@@ -588,11 +645,14 @@ pub fn main(init: std.process.Init) !void {
                 }
                 const out_name = try std.fmt.allocPrint(arena, "{d:0>2}.html", .{number});
                 const html = try lib.renderCanonEntry(arena, arc_post, arc, number, site_url);
-                try canon_arc_dir.writeFile(io, .{ .sub_path = out_name, .data = html });
+                try emitHtmlPage(arena, io, canon_arc_dir, arc_url_dir, out_name, html, arc_post.fm.date, &pages);
             }
             std.debug.print("rendered canon/{s}/ ({d} entries)\n", .{ arc.arc_slug, arc_posts.items.len });
         }
     }
+
+    const sitemap = try lib.renderSitemap(arena, pages.items, site_url);
+    try public_dir.writeFile(io, .{ .sub_path = "sitemap.xml", .data = sitemap });
 
     std.debug.print("\nwrote {d} posts ({d} draft{s}, {d} future-skipped) + essays.html + feed.xml + sitemap.xml\n", .{
         posts.items.len,
