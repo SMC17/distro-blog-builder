@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
 """Assert sitemap.xml lists exactly the pages the build emits.
 
-Builds two throwaway sites from the compiled binary: one with no optional
-templates, one with them. In both, the sitemap's <loc> set must equal the set
-of HTML pages actually written under public/.
+Builds throwaway sites from the compiled binary: one with no optional
+templates, one with them, one serving a committed homepage, and one served
+from a path prefix whose post slug carries a character XML must escape. In
+each, the sitemap's <loc> set must equal the set of HTML pages actually
+written under public/. (The site URL is never escaped by this harness; a unit
+test covers that case.)
 """
 import argparse
 import os
@@ -13,6 +16,10 @@ import tempfile
 import xml.etree.ElementTree as ET
 
 SITE = "https://example.invalid"
+# A site served from a path prefix. The ampersand is in the post slug only:
+# AMP_SITE itself carries no XML metacharacter.
+PREFIX_SITE = "https://example.invalid/blog"
+AMP_POST = "p&l-basics"
 NS = {"sm": "http://www.sitemaps.org/schemas/sitemap/0.9"}
 
 POSTS = [
@@ -38,18 +45,22 @@ def write_site(root: Path, templates: bool) -> None:
             "<!DOCTYPE html><html><body><h1>About</h1>{{site_url}}</body></html>\n")
 
 
-def build(binary: Path, root: Path) -> Path:
+def build(binary: Path, root: Path, site: str = SITE) -> Path:
     env = os.environ | {
         "BLOG_ROOT": str(root),
-        "BLOG_SITE_URL": SITE,
+        "BLOG_SITE_URL": site,
         "BLOG_TODAY": "2026-12-01",
     }
     subprocess.run([str(binary)], env=env, check=True, capture_output=True, timeout=60)
     return root / "public"
 
 
-def sitemap_locs(public: Path) -> list[str]:
-    tree = ET.parse(public / "sitemap.xml")
+def sitemap_locs(public: Path, label: str) -> list[str]:
+    try:
+        tree = ET.parse(public / "sitemap.xml")
+    except ET.ParseError as err:
+        # An unescaped & or < in a loc produces exactly this.
+        raise AssertionError(f"{label}: sitemap.xml is not well-formed XML: {err}") from err
     return [url.find("sm:loc", NS).text for url in tree.getroot().findall("sm:url", NS)]
 
 
@@ -69,12 +80,12 @@ def emitted_pages(public: Path) -> set[str]:
     return pages
 
 
-def check(public: Path, label: str) -> set[str]:
-    locs = sitemap_locs(public)
+def check(public: Path, label: str, site: str = SITE) -> set[str]:
+    locs = sitemap_locs(public, label)
     assert len(locs) == len(set(locs)), f"{label}: duplicate <loc> entries"
     for loc in locs:
-        assert loc.startswith(SITE + "/"), f"{label}: {loc} is not under {SITE}"
-    listed = {loc[len(SITE):] for loc in locs}
+        assert loc.startswith(site + "/"), f"{label}: {loc} is not under {site}"
+    listed = {loc[len(site):] for loc in locs}
     emitted = emitted_pages(public)
     phantom = sorted(listed - emitted)
     missing = sorted(emitted - listed)
@@ -130,9 +141,26 @@ def main() -> None:
         assert "/" in kept, "committed homepage: sitemap omits a page that is served"
         assert "/about.html" not in kept, "committed homepage: sitemap invents /about.html"
 
+        # A post slug that carries an XML metacharacter, on a site served from
+        # a path prefix. Before the fix, `<loc>` held a bare `&` and the whole
+        # sitemap failed to parse. (The site URL case is covered by the unit
+        # test "sitemap escapes XML metacharacters in loc and lastmod".)
+        amp_root = Path(temp) / "ampersand"
+        write_site(amp_root, templates=False)
+        (amp_root / "content/posts" / (AMP_POST + ".md")).write_text(
+            f"---\ntitle: P&L basics\ndate: 2026-11-03\nsummary: Ampersand fixture\n"
+            f"---\n\nBody for {AMP_POST}.\n")
+        amp_public = build(binary, amp_root, site=PREFIX_SITE)
+        amp = check(amp_public, "post slug with an ampersand", site=PREFIX_SITE)
+        assert "/posts/" + AMP_POST + ".html" in amp, "ampersand site: escaped post page missing"
+        amp_xml = (amp_public / "sitemap.xml").read_text()
+        assert "&amp;" in amp_xml, "ampersand site: ampersand was not escaped"
+        assert f"<loc>{PREFIX_SITE}/posts/{AMP_POST}.html</loc>" not in amp_xml, \
+            "ampersand site: bare ampersand left in a <loc>"
+
     print("SITEMAP_TASK_OK fresh=no-phantom-root-or-about templates=home-and-about-listed "
-          "committed=homepage-kept sections=listed canon=listed drafts=excluded "
-          "lastmod=post-date locs=emit-parity xml=parsed")
+          "committed=homepage-kept ampersand-slug=escaped sections=listed canon=listed "
+          "drafts=excluded lastmod=post-date locs=emit-parity xml=parsed")
 
 
 if __name__ == "__main__":

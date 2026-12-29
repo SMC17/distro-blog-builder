@@ -19,6 +19,14 @@ Unreleased
 - `tools/check_sitemap.py` (run in CI) asserts the sitemap's URL set equals
   the set of HTML pages under `public/`, on a site with optional templates,
   on one without, and on one serving a committed homepage.
+- Sitemap `<loc>` and `<lastmod>` text is XML-escaped, the way the feeds
+  already escape theirs. A post slug or site URL carrying `&` (or `<`) used
+  to make `sitemap.xml` unparseable. `tools/check_sitemap.py` now builds a
+  site whose post slug contains an ampersand (the site URL in that fixture is
+  plain) and fails on a bare `&` or malformed XML; a unit test covers a site
+  URL and a lastmod value that carry metacharacters. This is XML text
+  escaping, not URL encoding: a slug containing a space or `?` still reaches
+  `<loc>` as that byte.
 
 v0.1.0 - 2026-05-28
 -------------------

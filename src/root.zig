@@ -2059,6 +2059,12 @@ fn indexOfPage(pages: []const SitemapPage, path: []const u8) ?usize {
     return null;
 }
 
+// A bare `&` or `<` in a loc or lastmod makes the whole sitemap unparseable.
+// Both can reach here: a post file named `p&l-basics.md` slugs to
+// `/posts/p&l-basics.html`, and the configured site URL is copied verbatim.
+// The feeds already escape their URLs the same way (see xmlEscape above).
+// This is XML text escaping, not URL encoding: a space or `?` in a slug still
+// reaches `<loc>` as that byte.
 fn appendSitemapUrl(
     alloc: Allocator,
     out: *std.ArrayList(u8),
@@ -2072,11 +2078,17 @@ fn appendSitemapUrl(
     }
     try seen.append(alloc, page.path);
 
+    const loc = try std.fmt.allocPrint(alloc, "{s}{s}", .{ site_url, page.path });
+    defer alloc.free(loc);
+    const loc_esc = try xmlEscape(alloc, loc);
+    defer alloc.free(loc_esc);
+
     const lastmod = if (page.lastmod) |lm| lm else "";
-    const line = if (lastmod.len > 0)
-        try std.fmt.allocPrint(alloc, "<url><loc>{s}{s}</loc><lastmod>{s}</lastmod></url>\n", .{ site_url, page.path, lastmod })
-    else
-        try std.fmt.allocPrint(alloc, "<url><loc>{s}{s}</loc></url>\n", .{ site_url, page.path });
+    const line = if (lastmod.len > 0) line: {
+        const lm_esc = try xmlEscape(alloc, lastmod);
+        defer alloc.free(lm_esc);
+        break :line try std.fmt.allocPrint(alloc, "<url><loc>{s}</loc><lastmod>{s}</lastmod></url>\n", .{ loc_esc, lm_esc });
+    } else try std.fmt.allocPrint(alloc, "<url><loc>{s}</loc></url>\n", .{loc_esc});
     defer alloc.free(line);
     try out.appendSlice(alloc, line);
 }
@@ -3434,6 +3446,28 @@ test "sitemap leads with the homepage and drops repeated paths" {
     const post = std.mem.indexOf(u8, out, "<loc>https://example.invalid/posts/a.html</loc>").?;
     try std.testing.expect(home < post);
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, out, "posts/a.html"));
+}
+
+test "sitemap escapes XML metacharacters in loc and lastmod" {
+    const a = std.testing.allocator;
+    // A post file named `p&l-basics.md` slugs to `p&l-basics`, and a malformed
+    // frontmatter date can carry any byte: both land in XML text.
+    const pages = [_]SitemapPage{
+        .{ .path = "/posts/p&l-basics.html", .lastmod = "2026-11-01&x" },
+    };
+    const out = try renderSitemap(a, &pages, "https://example.invalid/?a=1&b=2");
+    defer a.free(out);
+    const expected =
+        \\<?xml version="1.0" encoding="UTF-8"?>
+        \\<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+        \\<url><loc>https://example.invalid/?a=1&amp;b=2/posts/p&amp;l-basics.html</loc><lastmod>2026-11-01&amp;x</lastmod></url>
+        \\</urlset>
+        \\
+    ;
+    try std.testing.expectEqualStrings(expected, out);
+    // No bare ampersand survives outside an entity reference.
+    try std.testing.expect(std.mem.indexOf(u8, out, "&l") == null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "&b=") == null);
 }
 
 test "sitemap with no pages is still a valid empty urlset" {
