@@ -201,6 +201,60 @@ fn slugifyHeading(alloc: Allocator, src: []const u8) ![]u8 {
     return out.toOwnedSlice(alloc);
 }
 
+// One H2's byte span inside a rendered body.
+const H2Span = struct { open: usize, close: usize };
+
+// Text of an H2 with any inline tags dropped.
+fn headingText(alloc: Allocator, inner: []const u8) ![]u8 {
+    var plain: std.ArrayList(u8) = .empty;
+    defer plain.deinit(alloc);
+    var in_tag: bool = false;
+    for (inner) |c| {
+        if (c == '<') in_tag = true else if (c == '>') in_tag = false else if (!in_tag) try plain.append(alloc, c);
+    }
+    return plain.toOwnedSlice(alloc);
+}
+
+// Pick the id for one TOC heading: its natural slug, or the next free `-1`,
+// `-2`, ... suffix when an earlier heading already took that slug.
+//
+// `natural` holds the slug every heading in this post would get on its own,
+// so a generated suffix never takes an id another heading owns: with headings
+// "Setup", "Setup", "Setup 1" the ids are setup, setup-2, setup-1, and the
+// heading titled "Setup 1" keeps its own anchor. `used` holds the ids already
+// handed out. Both maps own their keys; the returned slice is owned by `used`.
+fn uniqueHeadingSlug(
+    alloc: Allocator,
+    natural: *const std.StringHashMap(void),
+    used: *std.StringHashMap(void),
+    text: []const u8,
+) ![]u8 {
+    const base = try slugifyHeading(alloc, text);
+    defer alloc.free(base);
+    var candidate = try alloc.dupe(u8, base);
+    if (!used.contains(candidate)) {
+        used.put(candidate, {}) catch |err| {
+            alloc.free(candidate);
+            return err;
+        };
+        return candidate;
+    }
+    alloc.free(candidate);
+    var n: usize = 1;
+    while (true) : (n += 1) {
+        candidate = try std.fmt.allocPrint(alloc, "{s}-{d}", .{ base, n });
+        if (used.contains(candidate) or natural.contains(candidate)) {
+            alloc.free(candidate);
+            continue;
+        }
+        used.put(candidate, {}) catch |err| {
+            alloc.free(candidate);
+            return err;
+        };
+        return candidate;
+    }
+}
+
 // Render a Table of Contents from the H2 headings in `body_html`. Returns
 // empty string if there are fewer than `min_h2` H2 headings (default 3 is
 // the threshold for "this essay is long enough to warrant a TOC").
@@ -209,52 +263,76 @@ fn slugifyHeading(alloc: Allocator, src: []const u8) ![]u8 {
 // H2 so the TOC links can target them. The mutated body is returned in
 // `*body_out`; callers should free both returned strings.
 pub fn renderToc(alloc: Allocator, body_html: []const u8, min_h2: usize, body_out: *[]const u8) ![]u8 {
-    // Pass 1: count H2s.
-    var count: usize = 0;
+    // Pass 1: locate the H2 spans.
+    var spans: std.ArrayList(H2Span) = .empty;
+    defer spans.deinit(alloc);
     var pos: usize = 0;
-    while (std.mem.indexOfPos(u8, body_html, pos, "<h2>")) |p| {
-        count += 1;
-        pos = p + 4;
+    while (std.mem.indexOfPos(u8, body_html, pos, "<h2>")) |open| {
+        const close = std.mem.indexOfPos(u8, body_html, open + 4, "</h2>") orelse break;
+        try spans.append(alloc, .{ .open = open, .close = close });
+        pos = close + 5; // length of "</h2>"
     }
-    if (count < min_h2) {
+    if (spans.items.len < min_h2) {
         body_out.* = try alloc.dupe(u8, body_html);
         return alloc.dupe(u8, "");
     }
-    // Pass 2: rewrite body with id-injected H2s + collect (id, text) pairs.
+    // Pass 2: the natural slug of every heading, so a generated suffix never
+    // collides with an id another heading in the post owns by itself.
+    var natural = std.StringHashMap(void).init(alloc);
+    defer {
+        var natural_it = natural.keyIterator();
+        while (natural_it.next()) |k| alloc.free(k.*);
+        natural.deinit();
+    }
+    for (spans.items) |span| {
+        const text = try headingText(alloc, body_html[span.open + 4 .. span.close]);
+        defer alloc.free(text);
+        const slug = try slugifyHeading(alloc, text);
+        if (natural.contains(slug)) {
+            alloc.free(slug);
+        } else {
+            natural.put(slug, {}) catch |err| {
+                alloc.free(slug);
+                return err;
+            };
+        }
+    }
+    // Pass 3: rewrite the body with id-injected H2s and build the TOC.
     var new_body: std.ArrayList(u8) = .empty;
     defer new_body.deinit(alloc);
     var toc: std.ArrayList(u8) = .empty;
     defer toc.deinit(alloc);
+    // Ids handed to the headings this function generates. Ids elsewhere in
+    // the body (footnotes, hand-written HTML) are not inspected; the goal is
+    // only that the generated headings stay distinct from each other.
+    var used = std.StringHashMap(void).init(alloc);
+    defer {
+        var used_it = used.keyIterator();
+        while (used_it.next()) |k| alloc.free(k.*);
+        used.deinit();
+    }
     try toc.appendSlice(alloc, "<nav class=\"toc\" aria-label=\"Contents\"><div class=\"toc-title\">Contents</div><ol>\n");
     pos = 0;
-    while (std.mem.indexOfPos(u8, body_html, pos, "<h2>")) |open| {
-        try new_body.appendSlice(alloc, body_html[pos..open]);
-        const close = std.mem.indexOfPos(u8, body_html, open + 4, "</h2>") orelse break;
-        const inner = body_html[open + 4 .. close];
-        // Strip HTML tags inside h2 for slug/text. Cheap: collect non-tag chars.
-        var plain: std.ArrayList(u8) = .empty;
-        defer plain.deinit(alloc);
-        var in_tag: bool = false;
-        for (inner) |c| {
-            if (c == '<') in_tag = true else if (c == '>') in_tag = false else if (!in_tag) try plain.append(alloc, c);
-        }
-        const slug = try slugifyHeading(alloc, plain.items);
-        defer alloc.free(slug);
+    for (spans.items) |span| {
+        try new_body.appendSlice(alloc, body_html[pos..span.open]);
+        const plain = try headingText(alloc, body_html[span.open + 4 .. span.close]);
+        defer alloc.free(plain);
+        const slug = try uniqueHeadingSlug(alloc, &natural, &used, plain);
         const slug_esc = try htmlEscape(alloc, slug);
         defer alloc.free(slug_esc);
-        const inner_esc = try htmlEscape(alloc, plain.items);
+        const inner_esc = try htmlEscape(alloc, plain);
         defer alloc.free(inner_esc);
         // Emit modified <h2 id="..."> opener.
         const h_open = try std.fmt.allocPrint(alloc, "<h2 id=\"{s}\">", .{slug_esc});
         defer alloc.free(h_open);
         try new_body.appendSlice(alloc, h_open);
-        try new_body.appendSlice(alloc, inner);
+        try new_body.appendSlice(alloc, body_html[span.open + 4 .. span.close]);
         try new_body.appendSlice(alloc, "</h2>");
         // TOC entry.
         const toc_li = try std.fmt.allocPrint(alloc, "  <li><a href=\"#{s}\">{s}</a></li>\n", .{ slug_esc, inner_esc });
         defer alloc.free(toc_li);
         try toc.appendSlice(alloc, toc_li);
-        pos = close + 5; // length of "</h2>"
+        pos = span.close + 5; // length of "</h2>"
     }
     try new_body.appendSlice(alloc, body_html[pos..]);
     try toc.appendSlice(alloc, "</ol></nav>\n");
@@ -1932,7 +2010,24 @@ pub fn jsonEscape(alloc: Allocator, src: []const u8) ![]u8 {
     return out.toOwnedSlice(alloc);
 }
 
-pub fn renderSitemap(alloc: Allocator, posts: []const Post, site_url: []const u8) ![]u8 {
+// ---------------------------------------------------------------- sitemap
+
+/// One page that is live in public/, in the form the sitemap needs: a
+/// site-relative URL path starting with "/" ("/" for the homepage,
+/// "/essays.html", "/posts/hello.html") plus an optional lastmod value taken
+/// from the page's own frontmatter date.
+pub const SitemapPage = struct {
+    path: []const u8,
+    lastmod: ?[]const u8 = null,
+};
+
+/// Render sitemap.xml from the set of pages the build emitted. The sitemap
+/// never invents a URL: a page the build did not write (an optional
+/// `content/index.template.html` the site does not have, say) cannot appear
+/// here, and every page the build did write can. The homepage goes first when
+/// it exists; the rest keep the caller's order (newest post first). Repeated
+/// paths are dropped, so a re-rendered canon slot cannot appear twice.
+pub fn renderSitemap(alloc: Allocator, pages: []const SitemapPage, site_url: []const u8) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(alloc);
     const su = std.mem.trimEnd(u8, site_url, "/");
@@ -1943,26 +2038,59 @@ pub fn renderSitemap(alloc: Allocator, posts: []const Post, site_url: []const u8
         \\
     );
 
-    const home = try std.fmt.allocPrint(alloc, "<url><loc>{s}/</loc></url>\n", .{su});
-    defer alloc.free(home);
-    try out.appendSlice(alloc, home);
+    var seen: std.ArrayList([]const u8) = .empty;
+    defer seen.deinit(alloc);
 
-    const essays = try std.fmt.allocPrint(alloc, "<url><loc>{s}/essays.html</loc></url>\n", .{su});
-    defer alloc.free(essays);
-    try out.appendSlice(alloc, essays);
-
-    const about = try std.fmt.allocPrint(alloc, "<url><loc>{s}/about.html</loc></url>\n", .{su});
-    defer alloc.free(about);
-    try out.appendSlice(alloc, about);
-
-    for (posts) |p| {
-        const u = try std.fmt.allocPrint(alloc, "<url><loc>{s}/posts/{s}.html</loc><lastmod>{s}</lastmod></url>\n", .{ su, p.slug, p.fm.date });
-        defer alloc.free(u);
-        try out.appendSlice(alloc, u);
+    if (indexOfPage(pages, "/")) |home| {
+        try appendSitemapUrl(alloc, &out, &seen, su, pages[home]);
+    }
+    for (pages) |page| {
+        try appendSitemapUrl(alloc, &out, &seen, su, page);
     }
 
     try out.appendSlice(alloc, "</urlset>\n");
     return out.toOwnedSlice(alloc);
+}
+
+fn indexOfPage(pages: []const SitemapPage, path: []const u8) ?usize {
+    for (pages, 0..) |page, i| {
+        if (std.mem.eql(u8, page.path, path)) return i;
+    }
+    return null;
+}
+
+// A bare `&` or `<` in a loc or lastmod makes the whole sitemap unparseable.
+// Both can reach here: a post file named `p&l-basics.md` slugs to
+// `/posts/p&l-basics.html`, and the configured site URL is copied verbatim.
+// The feeds already escape their URLs the same way (see xmlEscape above).
+// This is XML text escaping, not URL encoding: a space or `?` in a slug still
+// reaches `<loc>` as that byte.
+fn appendSitemapUrl(
+    alloc: Allocator,
+    out: *std.ArrayList(u8),
+    seen: *std.ArrayList([]const u8),
+    site_url: []const u8,
+    page: SitemapPage,
+) !void {
+    if (page.path.len == 0) return;
+    for (seen.items) |already| {
+        if (std.mem.eql(u8, already, page.path)) return;
+    }
+    try seen.append(alloc, page.path);
+
+    const loc = try std.fmt.allocPrint(alloc, "{s}{s}", .{ site_url, page.path });
+    defer alloc.free(loc);
+    const loc_esc = try xmlEscape(alloc, loc);
+    defer alloc.free(loc_esc);
+
+    const lastmod = if (page.lastmod) |lm| lm else "";
+    const line = if (lastmod.len > 0) line: {
+        const lm_esc = try xmlEscape(alloc, lastmod);
+        defer alloc.free(lm_esc);
+        break :line try std.fmt.allocPrint(alloc, "<url><loc>{s}</loc><lastmod>{s}</lastmod></url>\n", .{ loc_esc, lm_esc });
+    } else try std.fmt.allocPrint(alloc, "<url><loc>{s}</loc></url>\n", .{loc_esc});
+    defer alloc.free(line);
+    try out.appendSlice(alloc, line);
 }
 
 fn truncateAt(s: []const u8, max: usize) []const u8 {
@@ -3201,6 +3329,56 @@ test "strip tags" {
     try std.testing.expectEqualStrings("hello world & cheese", out);
 }
 
+test "renderToc — repeated headings get unique ids" {
+    const a = std.testing.allocator;
+    const body = "<h2>Setup</h2>\n<p>one</p>\n<h2>Setup</h2>\n<p>two</p>\n<h2>Setup</h2>\n";
+    var mutated: []const u8 = undefined;
+    const toc = try renderToc(a, body, 1, &mutated);
+    defer a.free(toc);
+    defer a.free(mutated);
+    try std.testing.expectEqualStrings(
+        "<nav class=\"toc\" aria-label=\"Contents\"><div class=\"toc-title\">Contents</div><ol>\n" ++
+            "  <li><a href=\"#setup\">Setup</a></li>\n" ++
+            "  <li><a href=\"#setup-1\">Setup</a></li>\n" ++
+            "  <li><a href=\"#setup-2\">Setup</a></li>\n" ++
+            "</ol></nav>\n",
+        toc,
+    );
+    try std.testing.expect(std.mem.indexOf(u8, mutated, "<h2 id=\"setup\">") != null);
+    try std.testing.expect(std.mem.indexOf(u8, mutated, "<h2 id=\"setup-1\">") != null);
+    try std.testing.expect(std.mem.indexOf(u8, mutated, "<h2 id=\"setup-2\">") != null);
+}
+
+test "renderToc — distinct headings keep plain ids" {
+    const a = std.testing.allocator;
+    var mutated: []const u8 = undefined;
+    const toc = try renderToc(a, "<h2>Alpha</h2>\n<h2>Beta</h2>\n", 1, &mutated);
+    defer a.free(toc);
+    defer a.free(mutated);
+    try std.testing.expectEqualStrings("<h2 id=\"alpha\">Alpha</h2>\n<h2 id=\"beta\">Beta</h2>\n", mutated);
+}
+
+test "renderToc — a generated suffix never takes another heading's id" {
+    const a = std.testing.allocator;
+    // "Setup 1" slugs to setup-1 on its own, so the duplicate "Setup" must
+    // skip that id and take setup-2 instead.
+    const body = "<h2>Setup</h2>\n<h2>Setup</h2>\n<h2>Setup 1</h2>\n";
+    var mutated: []const u8 = undefined;
+    const toc = try renderToc(a, body, 1, &mutated);
+    defer a.free(toc);
+    defer a.free(mutated);
+    try std.testing.expectEqualStrings(
+        "<nav class=\"toc\" aria-label=\"Contents\"><div class=\"toc-title\">Contents</div><ol>\n" ++
+            "  <li><a href=\"#setup\">Setup</a></li>\n" ++
+            "  <li><a href=\"#setup-2\">Setup</a></li>\n" ++
+            "  <li><a href=\"#setup-1\">Setup 1</a></li>\n" ++
+            "</ol></nav>\n",
+        toc,
+    );
+    try std.testing.expect(std.mem.indexOf(u8, mutated, "<h2 id=\"setup-1\">Setup 1</h2>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, mutated, "<h2 id=\"setup-2\">Setup</h2>") != null);
+}
+
 test "calendar accepts same-day ISO timestamps and holds tomorrow" {
     const today = "2026-11-12";
     for ([_][]const u8{ "2026-11-11", "2026-11-12", "2026-11-12T00:00:00Z", "2026-11-12T23:59:59Z" }) |date| {
@@ -3212,4 +3390,95 @@ test "calendar accepts same-day ISO timestamps and holds tomorrow" {
     try std.testing.expect(!isFutureDate("2026-11-13T00:00:00Z", "2026-11-13"));
     try std.testing.expect(!isFutureDate("", today));
     try std.testing.expect(!isFutureDate("short", today));
+}
+
+test "sitemap lists exactly the pages it is given" {
+    const a = std.testing.allocator;
+    const pages = [_]SitemapPage{
+        .{ .path = "/" },
+        .{ .path = "/about.html" },
+        .{ .path = "/essays.html" },
+        .{ .path = "/posts/hello.html", .lastmod = "2026-11-01" },
+    };
+    const out = try renderSitemap(a, &pages, "https://example.invalid");
+    defer a.free(out);
+    const expected =
+        \\<?xml version="1.0" encoding="UTF-8"?>
+        \\<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+        \\<url><loc>https://example.invalid/</loc></url>
+        \\<url><loc>https://example.invalid/about.html</loc></url>
+        \\<url><loc>https://example.invalid/essays.html</loc></url>
+        \\<url><loc>https://example.invalid/posts/hello.html</loc><lastmod>2026-11-01</lastmod></url>
+        \\</urlset>
+        \\
+    ;
+    try std.testing.expectEqualStrings(expected, out);
+}
+
+test "sitemap omits pages the build did not emit" {
+    const a = std.testing.allocator;
+    // A site with no content/index.template.html and no about.template.html:
+    // neither page is written, so neither may be advertised.
+    const pages = [_]SitemapPage{
+        .{ .path = "" },
+        .{ .path = "/essays.html" },
+        .{ .path = "/posts/hello.html", .lastmod = "2026-11-01" },
+    };
+    const out = try renderSitemap(a, &pages, "https://example.invalid");
+    defer a.free(out);
+    try std.testing.expect(std.mem.indexOf(u8, out, "<loc>https://example.invalid/</loc>") == null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "about.html") == null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "<loc>https://example.invalid/essays.html</loc>") != null);
+    // An empty path is dropped rather than rendered as a bare site URL.
+    try std.testing.expect(std.mem.indexOf(u8, out, "<loc>https://example.invalid</loc>") == null);
+}
+
+test "sitemap leads with the homepage and drops repeated paths" {
+    const a = std.testing.allocator;
+    const pages = [_]SitemapPage{
+        .{ .path = "/posts/a.html", .lastmod = "2026-11-02" },
+        .{ .path = "/" },
+        .{ .path = "/posts/a.html", .lastmod = "2026-11-02" },
+    };
+    const out = try renderSitemap(a, &pages, "https://example.invalid");
+    defer a.free(out);
+    const home = std.mem.indexOf(u8, out, "<loc>https://example.invalid/</loc>").?;
+    const post = std.mem.indexOf(u8, out, "<loc>https://example.invalid/posts/a.html</loc>").?;
+    try std.testing.expect(home < post);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, out, "posts/a.html"));
+}
+
+test "sitemap escapes XML metacharacters in loc and lastmod" {
+    const a = std.testing.allocator;
+    // A post file named `p&l-basics.md` slugs to `p&l-basics`, and a malformed
+    // frontmatter date can carry any byte: both land in XML text.
+    const pages = [_]SitemapPage{
+        .{ .path = "/posts/p&l-basics.html", .lastmod = "2026-11-01&x" },
+    };
+    const out = try renderSitemap(a, &pages, "https://example.invalid/?a=1&b=2");
+    defer a.free(out);
+    const expected =
+        \\<?xml version="1.0" encoding="UTF-8"?>
+        \\<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+        \\<url><loc>https://example.invalid/?a=1&amp;b=2/posts/p&amp;l-basics.html</loc><lastmod>2026-11-01&amp;x</lastmod></url>
+        \\</urlset>
+        \\
+    ;
+    try std.testing.expectEqualStrings(expected, out);
+    // No bare ampersand survives outside an entity reference.
+    try std.testing.expect(std.mem.indexOf(u8, out, "&l") == null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "&b=") == null);
+}
+
+test "sitemap with no pages is still a valid empty urlset" {
+    const a = std.testing.allocator;
+    const out = try renderSitemap(a, &.{}, "https://example.invalid/");
+    defer a.free(out);
+    const expected =
+        \\<?xml version="1.0" encoding="UTF-8"?>
+        \\<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+        \\</urlset>
+        \\
+    ;
+    try std.testing.expectEqualStrings(expected, out);
 }

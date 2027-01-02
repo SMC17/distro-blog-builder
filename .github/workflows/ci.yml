@@ -22,3 +22,5 @@ jobs:
         run: zig build test --summary all
       - name: Calendar publication contract
         run: python3 tools/check_calendar.py
+      - name: Sitemap emission contract
+        run: python3 tools/check_sitemap.py

@@ -14,7 +14,11 @@ Given `$BLOG_ROOT/content/`, the builder writes to `$BLOG_ROOT/public/`:
 - `posts/<slug>.crosspost.txt` X / LinkedIn / elevator snippets
 - `essays.html` index of all posts (newest first)
 - `feed.xml` RSS 2.0 with full text
-- `sitemap.xml` for crawlers
+- `sitemap.xml` for crawlers, listing exactly the pages the build emits: the
+  homepage and `about.html` only when the site has them (a
+  `content/index.template.html` / `content/about.template.html`, or a
+  committed `public/index.html` / `public/about.html`), plus the section and
+  canon pages
 - `lab/`, `objects/`, `workshop/`, `canon/`, `substrate/` section trees
 
 Sections, source kinds, and frontmatter
